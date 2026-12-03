@@ -1097,7 +1097,7 @@ static void init_credit_wr(perftest_context_t *ctx, perftest_config_t *cfg)
     }
 }
 
-static int prepare_credit_wr(perftest_context_t *ctx, perftest_config_t *cfg)
+int prepare_credit_wr(perftest_context_t *ctx, perftest_config_t *cfg)
 {
     run_test_ctx_t *run_ctx = &ctx->run_ctx;
     /* Handle half bidirectional test */
@@ -1130,7 +1130,7 @@ free_creditwr:
     return -1;
 }
 
-static inline void destroy_credit_wr(perftest_context_t *ctx)
+void destroy_credit_wr(perftest_context_t *ctx)
 {
     run_test_ctx_t *run_ctx = &ctx->run_ctx;
     if (run_ctx->remote_credit_sge != NULL) {
