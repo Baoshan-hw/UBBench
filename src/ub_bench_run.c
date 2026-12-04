@@ -1296,6 +1296,13 @@ int bench_run_sequential(perftest_context_t *ctx, perftest_config_t *cfg)
                     LOG_ERROR("Failed to prepare jfr wr for send_bw server.\n");
                     return -1;
                 }
+                if (cfg->enable_credit) {
+                    ret = prepare_credit_wr(ctx, cfg);
+                    if (ret != 0) {
+                        LOG_ERROR("Failed to prepare credit wr for send_bw server.\n");
+                        goto err_destroy_jfr_wr;
+                    }
+                }
                 /* infinite forces the worker-based recv path (run_once_bw_recv
                  * is count-bound and shared with pipeline). */
                 if (cfg->threads > 1 || cfg->time_type.bs.infinite == 1) {
@@ -1333,6 +1340,10 @@ int bench_run_sequential(perftest_context_t *ctx, perftest_config_t *cfg)
                                                           (cfg->all == true) ? (r == 0) : true);
                     }
                 }
+                if (cfg->enable_credit) {
+                    destroy_credit_wr(ctx);
+                }
+err_destroy_jfr_wr:
                 destroy_jfr_wr(ctx);
                 if (ret != 0) {
                     return -1;
