@@ -326,6 +326,7 @@ static void *sequential_worker(void *arg)
                 if (!collecting) {
                     collecting = true;
                     hist_reset(&t->hist);
+                    t->top_delta[0] = t->top_delta[1] = t->top_delta[2] = 0;
                     t->interval_min = (uint64_t)-1;
                     t->interval_max = 0;
                     t->start_time = get_cycles();
@@ -409,6 +410,7 @@ static void *sequential_worker(void *arg)
 
         if (collecting) {
             hist_add(&t->hist, delta);
+            top3_update(t->top_delta, delta);
             if (delta < t->interval_min) {
                 t->interval_min = delta;
             }
@@ -866,6 +868,10 @@ static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg
         }
     }
 
+    /* Final report stats/t_max reflect the sample set with the two largest
+     * values dropped. */
+    hist_trim_threads_top2(&global_hist, args, cfg->threads);
+
     if (cfg->time_type.bs.duration == 1) {
         global_start = ctx->run_ctx.tposted[0];
         global_end = ctx->run_ctx.tcompleted[0];
@@ -1026,6 +1032,7 @@ static int run_sweep_client(perftest_context_t *ctx, perftest_config_t *cfg)
                 global_end = args[i].end_time;
             }
         }
+        hist_trim_threads_top2(&merged, args, cfg->threads);
 
         double bw_avg = ((double)avg_size * total_count * cpu_mhz * PERFTEST_M) /
                         ((double)(global_end - global_start) * unit_ratio);

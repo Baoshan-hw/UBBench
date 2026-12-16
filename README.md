@@ -365,6 +365,8 @@ ub_bench write_bw -d <DEV_NAME> --mode pipeline --bw-only -y -S <SERVER_IP>
 
 sequential 模式与 pipeline 模式的输出格式不同：
 
+> BW 报告的 `t_max` / `Pmax` 与全部时延统计（`t_avg`、分位数）基于**去除最大 2 个样本后**的样本集计算；样本数 ≤ 2 时不裁剪。`-y` 周期行为原始值（不裁剪），仅最终报告/同步数据裁剪。
+
 **sequential 模式**：
 
 | 列 | 说明 |
@@ -374,7 +376,7 @@ sequential 模式与 pipeline 模式的输出格式不同：
 | QPS_actual | 实际吞吐速率（包/秒） |
 | BW_avg | 平均带宽 |
 | MsgRate | 消息速率（Mpps） |
-| t_min / t_max | 最小 / 最大时延（微秒） |
+| t_min / t_max | 最小 / 最大时延（微秒；t_max 为去除最大 2 个样本后的最大值） |
 | t_median / t_avg | 中位数 / 平均时延（微秒） |
 | 99% / 99.9% / 99.99% / 99.999% | 时延分位数（微秒，nearest-rank） |
 

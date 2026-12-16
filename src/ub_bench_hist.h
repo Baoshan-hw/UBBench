@@ -41,16 +41,12 @@ static inline void hist_reset(latency_hist_t *h)
     h->max_delta = 0;
 }
 
-static inline void hist_add(latency_hist_t *h, uint64_t delta)
+static inline int hist_bucket_of(uint64_t delta)
 {
     if (delta == 0) {
-        h->buckets[0]++;
-        h->total_count++;
-        h->sum_delta += delta;
-        h->min_delta = 0;
-        return;
+        return 0;
     }
-    int mag = delta ? (63 - __builtin_clzll(delta)) : 0;
+    int mag = 63 - __builtin_clzll(delta);
     if (mag >= HIST_MAX_MAG) {
         mag = HIST_MAX_MAG - 1;
     }
@@ -62,7 +58,12 @@ static inline void hist_add(latency_hist_t *h, uint64_t delta)
     if (sub >= HIST_SUB_NUM) {
         sub = HIST_SUB_NUM - 1;
     }
-    h->buckets[mag * HIST_SUB_NUM + sub]++;
+    return mag * HIST_SUB_NUM + sub;
+}
+
+static inline void hist_add(latency_hist_t *h, uint64_t delta)
+{
+    h->buckets[hist_bucket_of(delta)]++;
     h->total_count++;
     h->sum_delta += delta;
     if (delta < h->min_delta) {
@@ -71,6 +72,51 @@ static inline void hist_add(latency_hist_t *h, uint64_t delta)
     if (delta > h->max_delta) {
         h->max_delta = delta;
     }
+}
+
+/* Remove one sample with exactly this delta (inverse of hist_add).
+ * Caller must guarantee this delta was previously added; defensive guards
+ * keep the counts consistent otherwise. min/max are caller-managed. */
+static inline void hist_remove(latency_hist_t *h, uint64_t delta)
+{
+    int idx = hist_bucket_of(delta);
+    if (h->buckets[idx] == 0 || h->total_count == 0) {
+        return;
+    }
+    h->buckets[idx]--;
+    h->total_count--;
+    h->sum_delta -= delta;
+}
+
+/* Track the three largest deltas seen so far (0 = unset). Exact values,
+ * maintained at every hist_add call site. */
+static inline void top3_update(uint64_t top[3], uint64_t delta)
+{
+    if (delta > top[0]) {
+        top[2] = top[1];
+        top[1] = top[0];
+        top[0] = delta;
+    } else if (delta > top[1]) {
+        top[2] = top[1];
+        top[1] = delta;
+    } else if (delta > top[2]) {
+        top[2] = delta;
+    }
+}
+
+/* Drop the two largest samples from a merged histogram. top[0..2] must hold
+ * the exact 1st..3rd largest deltas of ALL samples in h. Skipped when h
+ * holds <= 2 samples or the tracker is inconsistent with h->max_delta
+ * (fail-safe: report untrimmed). Afterwards avg/percentiles reflect the
+ * trimmed sample set and max_delta is the third-largest value. */
+static inline void hist_trim_top2(latency_hist_t *h, const uint64_t top[3])
+{
+    if (h->total_count <= 2 || top[0] != h->max_delta) {
+        return;
+    }
+    hist_remove(h, top[0]);
+    hist_remove(h, top[1]);
+    h->max_delta = top[2];
 }
 
 static inline uint64_t hist_bucket_to_value(int bucket_idx)

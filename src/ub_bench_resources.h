@@ -206,7 +206,25 @@ typedef struct {
      * hist.min_delta/max_delta stay whole-run cumulative for the final report. */
     uint64_t interval_min;
     uint64_t interval_max;
+    /* Exact three largest deltas seen (0 = unset), maintained at every
+     * hist_add call site; merged at report time for the top-2 trim. */
+    uint64_t top_delta[3];
 } bench_thread_arg_t;
+
+/* Merge the per-thread top-3 trackers into the global top-3 and drop the
+ * two largest samples of the merged histogram (see hist_trim_top2).
+ * Call once after hist_merge(), before any report. */
+static inline void hist_trim_threads_top2(latency_hist_t *merged, const bench_thread_arg_t *args,
+                                           uint32_t threads)
+{
+    uint64_t top[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < threads; i++) {
+        top3_update(top, args[i].top_delta[0]);
+        top3_update(top, args[i].top_delta[1]);
+        top3_update(top, args[i].top_delta[2]);
+    }
+    hist_trim_top2(merged, top);
+}
 
 /* calculate sge addr offset and step forward. */
 static inline void increase_loc_addr(urma_sge_t *sge, uint32_t size, uint64_t rcnt, uint64_t prim_addr,

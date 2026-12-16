@@ -2055,6 +2055,7 @@ static void *run_once_bw_thread(void *arg)
             if (run_ctx->state == START_STATE && !collecting) {
                 collecting = true;
                 hist_reset(&t->hist);
+                t->top_delta[0] = t->top_delta[1] = t->top_delta[2] = 0;
                 t->start_time = get_cycles();
             } else if (run_ctx->state != START_STATE) {
                 collecting = false;
@@ -2154,6 +2155,7 @@ static void *run_once_bw_thread(void *arg)
                     if (cfg->bw_only == false && collecting) {
                         uint64_t delta = get_cycles() - cr[i].user_ctx;
                         hist_add(&t->hist, delta);
+                        top3_update(t->top_delta, delta);
                     }
                 }
             } else if (cqe_cnt < 0) {
@@ -2265,6 +2267,9 @@ static int run_once_bw_mt(perftest_context_t *ctx, perftest_config_t *cfg)
             global_end = args[i].end_time;
         }
     }
+    /* Final report stats/t_max reflect the sample set with the two largest
+     * values dropped. */
+    hist_trim_threads_top2(&global_hist, args, cfg->threads);
 
     if (cfg->time_type.bs.duration == 1) {
         global_start = run_ctx->tposted[0];
