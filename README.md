@@ -118,7 +118,7 @@ sequential 模式逐包采集 WR 完成时延（`tcompleted - tposted`），写�
 | 带宽语义 | 前向满带宽 | 前向满带宽 | **前向（大包 ≈ 半线速：回程占对向链路，物理固有）** |
 | QPS 语义 | 包/秒 | 包/秒 | **往返/秒（自然上限 1/(2L+2D)）** |
 
-> pingpong 模式下 `--min_size/--max_size`（随机 IO）、`--sweep -a` 组合不支持；`-B`、深度类参数的既有约束自动继承。write 的回包检测用内存轮询（payload 末字节序号），send 用 recv CQE。
+> pingpong 模式下 `--min_size/--max_size`（随机 IO）、`--sweep -a` 组合不支持；`-B`、深度类参数的既有约束自动继承。write 的回包检测用内存轮询（payload 末字节序号，无完成事件，`-e` 不适用）；send 用 recv CQE（`-e` 事件等待支持，唤醒开销计入 RT/2 样本）。
 
 ## 命令
 

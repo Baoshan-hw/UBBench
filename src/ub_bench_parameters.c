@@ -1791,8 +1791,11 @@ int check_local_cfg(perftest_config_t *cfg)
 
     /* send_bw server: pipeline/credit/jfce modes use run_once_bw_recv (shared jfc_r[0]),
        force threads=1 so JFCs are shared. Sequential mode (without credit/jfce) supports
-       multi-threaded recv via per-jetty JFC + recv_server_worker. jettys stays at client's value. */
+       multi-threaded recv via per-jetty JFC + recv_server_worker. jettys stays at client's value.
+       Ping-pong is excluded: its server workers own per-lane JFCs/jfce events, the reset
+       would break the per-lane worker pairing. */
     if (cfg->server_ip == NULL && cfg->cmd == PERFTEST_SEND_BW && cfg->threads > 1 &&
+        cfg->mode != PERFTEST_MODE_PINGPONG &&
         (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->enable_credit || cfg->use_jfce)) {
         LOG_INFO("send_bw server: --threads reset to 1 (pipeline/credit/event requires shared CQ), jettys=%u.\n",
                   cfg->jettys);
@@ -1935,14 +1938,13 @@ int check_local_cfg(perftest_config_t *cfg)
                       "fixed payload sync position.\n");
             exit(1);
         }
-        /* All ping-pong workers are busy-poll/spin (no event waits); -e would
-         * only silently create unused jfce objects -- and the send_bw server
-         * thread reset below (shared-CQ requirement) would break the
-         * per-lane worker pairing. */
-        if (cfg->use_jfce == true) {
-            LOG_ERROR("--mode pingpong workers are busy-polling; -e (jfc event) "
-                      "has no effect and is rejected to avoid the send_bw server "
-                      "thread reset breaking the lane pairing.\n");
+        /* -e on ping-pong write: the memory-polled write-back anchor has no
+         * completion events to wait on. The parse-level write+events check
+         * rejects this earlier; keep a defensive guard here. Send ping-pong
+         * supports -e (all of its wait points are CQEs). */
+        if (cfg->use_jfce == true && cfg->api_type == PERFTEST_WRITE) {
+            LOG_ERROR("--mode pingpong write cannot use -e: the memory-polling "
+                      "sync anchor has no completion events.\n");
             exit(1);
         }
     }
