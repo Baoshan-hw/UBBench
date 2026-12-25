@@ -20,6 +20,7 @@
 #include "urma_api.h"
 
 #define SEQ_PEER_EXIT_CMD ('Q')
+#define PINGPONG_PEER_TIMEOUT_S (10)
 
 static const char *g_seq_sync_before[] = {"seq_before_read_bw", "seq_before_write_bw",
                                           "seq_before_send_bw", "seq_before_atomic_bw"};
@@ -460,6 +461,633 @@ static void *sequential_worker(void *arg)
     return NULL;
 }
 
+/* ============ ping-pong mode: round-trip/2 latency semantics ============ */
+
+/* Buffer base offsets for ping-pong sync pointers, derived from the same
+ * formulas as init_write_jfs_wr_sg()/init_jfr_wr() (the local_buf[] entries
+ * alias local_buf[0] in shared-segment mode, so the per-lane block offset
+ * must be applied explicitly):
+ *   recv block i: local_buf[0] + i*buf_size (peer writes land here)
+ *   src  block i: local_buf[0] + (jettys+i)*buf_size (our payload source) */
+static inline void pingpong_buf_bases(perftest_context_t *ctx, perftest_config_t *cfg,
+                                       uint32_t id, uint64_t *recv_base, uint64_t *src_base)
+{
+    if (cfg->seg_pre_jetty == false) {
+        *recv_base = (uint64_t)ctx->local_buf[0] + (uint64_t)id * ctx->buf_size;
+        *src_base = (uint64_t)ctx->local_buf[0] + (uint64_t)(cfg->jettys + id) * ctx->buf_size;
+    } else {
+        *recv_base = (uint64_t)ctx->local_buf[id];
+        *src_base = (uint64_t)ctx->local_buf[id] + ctx->buf_size;
+    }
+}
+
+/* Post one receive WR for lane id (both jetty modes). jfr_post_list is
+ * forced to 1 in ping-pong mode. */
+static int pingpong_post_recv(perftest_context_t *ctx, perftest_config_t *cfg, uint32_t id)
+{
+    urma_jfr_wr_t *wr = &ctx->run_ctx.jfr_wr[id];
+    urma_jfr_wr_t *bad_wr = NULL;
+    urma_status_t status;
+
+    if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
+        status = urma_post_jfr_wr(ctx->jfr[id], wr, &bad_wr);
+    } else {
+        status = urma_post_jetty_recv_wr(ctx->jetty[id], wr, &bad_wr);
+    }
+    if (status != URMA_SUCCESS) {
+        LOG_ERROR("Failed to post recv wr, lane %u, status: %d.\n", id, (int)status);
+        return -1;
+    }
+    return 0;
+}
+
+/* Client write ping-pong worker: post write -> CQE (ack) -> spin for the
+ * peer's same-size write-back landing in the recv block -> sample = RT/2. */
+static void *pingpong_worker_write(void *arg)
+{
+    bench_thread_arg_t *t = (bench_thread_arg_t *)arg;
+    perftest_context_t *ctx = t->ctx;
+    perftest_config_t *cfg = t->cfg;
+    run_test_ctx_t *run_ctx = &ctx->run_ctx;
+    uint32_t id = t->jetty_start;
+
+    urma_status_t status;
+    urma_cr_t cr;
+    uint64_t scnt = 0;
+
+    uint64_t interval = (cfg->qps > 0) ? (uint64_t)(t->cpu_mhz * PERFTEST_M / cfg->qps) : 0;
+    uint64_t next_deadline = 0;
+
+    urma_jfs_wr_t *wr = &run_ctx->jfs_wr[id];
+    bool collecting = (cfg->time_type.bs.iterations == 1 || cfg->time_type.bs.infinite == 1);
+    uint64_t sweep_start = 0;
+    bool sweep_active = (t->time_limit_cycles > 0);
+
+    if (sweep_active) {
+        sweep_start = get_cycles();
+        collecting = true;
+    }
+    t->start_time = get_cycles();
+
+    uint64_t recv_base, src_base;
+    pingpong_buf_bases(ctx, cfg, id, &recv_base, &src_base);
+    volatile char *poll_buf = (volatile char *)(recv_base + cfg->size - 1);
+    volatile char *post_buf = (volatile char *)(src_base + cfg->size - 1);
+    /* Start at 1: the sync bytes are initialized to -1 (poll) / 0 (source,
+     * also what warm-up posts carry) before the rendezvous, so no stale
+     * value can equal a valid first sequence. */
+    uint8_t seq = 1;
+    /* Idle guard: if the peer stops responding, exit instead of spinning
+     * forever (same policy as recv_server_worker's 10s disconnect timeout). */
+    uint64_t spin_timeout = (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
+
+    while (1) {
+        if (g_exit_flag) {
+            break;
+        }
+        if (sweep_active) {
+            uint64_t elapsed = get_cycles() - sweep_start;
+            if (elapsed >= t->time_limit_cycles) {
+                break;
+            }
+        }
+
+        if (cfg->time_type.bs.duration == 1) {
+            if (run_ctx->state == END_STATE) {
+                break;
+            }
+            if (cfg->time_type.bs.infinite == 1) {
+                collecting = true;
+            } else if (run_ctx->state == START_STATE) {
+                if (!collecting) {
+                    collecting = true;
+                    hist_reset(&t->hist);
+                    t->top_delta[0] = t->top_delta[1] = t->top_delta[2] = 0;
+                    t->interval_min = (uint64_t)-1;
+                    t->interval_max = 0;
+                    t->start_time = get_cycles();
+                }
+            } else {
+                collecting = false;
+            }
+        }
+
+        if (interval > 0 && next_deadline > 0) {
+            while (get_cycles() < next_deadline) {
+                if (g_exit_flag) {
+                    break;
+                }
+            }
+            if (g_exit_flag) {
+                break;
+            }
+        }
+
+        uint64_t tposted = get_cycles();
+        next_deadline = tposted + interval;
+
+        wr->flag.bs.complete_enable = 1;
+        *post_buf = (char)seq;
+
+        urma_jfs_wr_t *bad_wr = NULL;
+        if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
+            status = urma_post_jfs_wr(ctx->jfs[id], wr, &bad_wr);
+        } else {
+            status = urma_post_jetty_send_wr(ctx->jetty[id], wr, &bad_wr);
+        }
+        if (status != URMA_SUCCESS) {
+            LOG_ERROR("Failed to post WR, thread %u, scnt %lu.\n", id, scnt);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+
+        int cqe_cnt;
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
+
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            if (cfg->error_suspend == false) {
+                if (__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1)) {
+                    LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                              cr_status_str((int)cr.status), (int)cr.status, id);
+                }
+                t->end_time = get_cycles();
+                return (void *)(intptr_t)(-1);
+            }
+            LOG_ERROR("CR error: %s (status %d), thread %u isolated (error_suspend).\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            t->err_count++;
+            t->end_time = get_cycles();
+            return NULL;
+        }
+
+        /* Spin for the peer's same-size write-back: the payload's last byte
+         * carries the sequence. Guarded exits keep us from spinning forever
+         * when the peer dies mid-run. */
+        uint64_t spin_start = get_cycles();
+        while (*poll_buf != (char)seq) {
+            if (g_exit_flag || run_ctx->abort) {
+                break;
+            }
+            if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
+                break;
+            }
+            if (get_cycles() - spin_start > spin_timeout) {
+                LOG_ERROR("Ping-pong peer timeout (no response for %ds), thread %u.\n",
+                          PINGPONG_PEER_TIMEOUT_S, id);
+                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+                break;
+            }
+        }
+        if (*poll_buf != (char)seq) {
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(run_ctx->abort ? -1 : 0);
+        }
+
+        uint64_t tcompleted = get_cycles();
+        /* Round trip = post + one-way data + peer turnaround + one-way data
+         * back; report the one-way estimate (RT/2), matching write_lat. */
+        uint64_t delta = (tcompleted - tposted) / 2;
+
+        if (collecting) {
+            hist_add(&t->hist, delta);
+            top3_update(t->top_delta, delta);
+            if (delta < t->interval_min) {
+                t->interval_min = delta;
+            }
+            if (delta > t->interval_max) {
+                t->interval_max = delta;
+            }
+        }
+
+        scnt++;
+
+        if (__atomic_load_n(&t->snap_request, __ATOMIC_ACQUIRE)) {
+            t->snap = t->hist;
+            t->snap.min_delta = t->interval_min;
+            t->snap.max_delta = t->interval_max;
+            t->interval_min = (uint64_t)-1;
+            t->interval_max = 0;
+            __atomic_store_n(&t->snap_ready, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->snap_request, 0, __ATOMIC_RELAXED);
+        }
+
+        if (cfg->time_type.bs.iterations == 1 && scnt >= cfg->iters) {
+            break;
+        }
+        seq++;
+    }
+
+    t->end_time = get_cycles();
+    return NULL;
+}
+
+/* Server write ping-pong worker: spin for the client's write, then write the
+ * same-size payload (carrying the sequence) back. */
+static void *pingpong_server_worker_write(void *arg)
+{
+    bench_thread_arg_t *t = (bench_thread_arg_t *)arg;
+    perftest_context_t *ctx = t->ctx;
+    perftest_config_t *cfg = t->cfg;
+    run_test_ctx_t *run_ctx = &ctx->run_ctx;
+    uint32_t id = t->jetty_start;
+
+    urma_status_t status;
+    urma_cr_t cr;
+    uint64_t rcnt = 0;
+
+    urma_jfs_wr_t *wr = &run_ctx->jfs_wr[id];
+
+    uint64_t recv_base, src_base;
+    pingpong_buf_bases(ctx, cfg, id, &recv_base, &src_base);
+    volatile char *poll_buf = (volatile char *)(recv_base + cfg->size - 1);
+    volatile char *post_buf = (volatile char *)(src_base + cfg->size - 1);
+    uint8_t seq = 1;
+    uint64_t spin_timeout = (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
+
+    t->start_time = get_cycles();
+
+    while (1) {
+        if (run_ctx->abort || g_exit_flag) {
+            break;
+        }
+        if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
+            break;
+        }
+        if (cfg->time_type.bs.iterations == 1 && rcnt >= cfg->iters) {
+            break;
+        }
+
+        uint64_t spin_start = get_cycles();
+        while (*poll_buf != (char)seq) {
+            if (run_ctx->abort || g_exit_flag) {
+                break;
+            }
+            if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
+                break;
+            }
+            /* In iterations mode the client stops after cfg->iters; if it is
+             * gone (error/exit), fall out via the idle timeout. */
+            if (get_cycles() - spin_start > spin_timeout) {
+                LOG_ERROR("Ping-pong client timeout (no request for %ds), thread %u.\n",
+                          PINGPONG_PEER_TIMEOUT_S, id);
+                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+                break;
+            }
+        }
+        if (*poll_buf != (char)seq) {
+            break;
+        }
+
+        *post_buf = (char)seq;
+        wr->flag.bs.complete_enable = 1;
+
+        urma_jfs_wr_t *bad_wr = NULL;
+        if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
+            status = urma_post_jfs_wr(ctx->jfs[id], wr, &bad_wr);
+        } else {
+            status = urma_post_jetty_send_wr(ctx->jetty[id], wr, &bad_wr);
+        }
+        if (status != URMA_SUCCESS) {
+            LOG_ERROR("Failed to post response WR, thread %u, rcnt %lu.\n", id, rcnt);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        int cqe_cnt;
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        rcnt++;
+        seq++;
+    }
+
+    t->end_time = get_cycles();
+    return NULL;
+}
+
+/* Client send ping-pong worker: post send -> send CQE -> wait for the peer's
+ * reply send to land on the JFR (recv CQE) -> sample = RT/2 -> repost recv.
+ * Recvs are pre-posted by the orchestrator and reposted after each reply. */
+static void *pingpong_worker_send(void *arg)
+{
+    bench_thread_arg_t *t = (bench_thread_arg_t *)arg;
+    perftest_context_t *ctx = t->ctx;
+    perftest_config_t *cfg = t->cfg;
+    run_test_ctx_t *run_ctx = &ctx->run_ctx;
+    uint32_t id = t->jetty_start;
+
+    urma_status_t status;
+    urma_cr_t cr;
+    uint64_t scnt = 0;
+
+    uint64_t interval = (cfg->qps > 0) ? (uint64_t)(t->cpu_mhz * PERFTEST_M / cfg->qps) : 0;
+    uint64_t next_deadline = 0;
+
+    urma_jfs_wr_t *wr = &run_ctx->jfs_wr[id];
+    bool collecting = (cfg->time_type.bs.iterations == 1 || cfg->time_type.bs.infinite == 1);
+    uint64_t sweep_start = 0;
+    bool sweep_active = (t->time_limit_cycles > 0);
+
+    if (sweep_active) {
+        sweep_start = get_cycles();
+        collecting = true;
+    }
+    t->start_time = get_cycles();
+
+    while (1) {
+        if (g_exit_flag) {
+            break;
+        }
+        if (sweep_active) {
+            uint64_t elapsed = get_cycles() - sweep_start;
+            if (elapsed >= t->time_limit_cycles) {
+                break;
+            }
+        }
+
+        if (cfg->time_type.bs.duration == 1) {
+            if (run_ctx->state == END_STATE) {
+                break;
+            }
+            if (cfg->time_type.bs.infinite == 1) {
+                collecting = true;
+            } else if (run_ctx->state == START_STATE) {
+                if (!collecting) {
+                    collecting = true;
+                    hist_reset(&t->hist);
+                    t->top_delta[0] = t->top_delta[1] = t->top_delta[2] = 0;
+                    t->interval_min = (uint64_t)-1;
+                    t->interval_max = 0;
+                    t->start_time = get_cycles();
+                }
+            } else {
+                collecting = false;
+            }
+        }
+
+        if (interval > 0 && next_deadline > 0) {
+            while (get_cycles() < next_deadline) {
+                if (g_exit_flag) {
+                    break;
+                }
+            }
+            if (g_exit_flag) {
+                break;
+            }
+        }
+
+        uint64_t tposted = get_cycles();
+        next_deadline = tposted + interval;
+
+        wr->flag.bs.complete_enable = 1;
+
+        urma_jfs_wr_t *bad_wr = NULL;
+        if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
+            status = urma_post_jfs_wr(ctx->jfs[id], wr, &bad_wr);
+        } else {
+            status = urma_post_jetty_send_wr(ctx->jetty[id], wr, &bad_wr);
+        }
+        if (status != URMA_SUCCESS) {
+            LOG_ERROR("Failed to post WR, thread %u, scnt %lu.\n", id, scnt);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+
+        int cqe_cnt;
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
+
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            if (cfg->error_suspend == false) {
+                if (__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1)) {
+                    LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                              cr_status_str((int)cr.status), (int)cr.status, id);
+                    if (cr.status == URMA_CR_RNR_RETRY_CNT_EXC_ERR) {
+                        LOG_ERROR("Hint: receiver buffer exhausted, try increasing -R or reducing --threads.\n");
+                    }
+                }
+                t->end_time = get_cycles();
+                return (void *)(intptr_t)(-1);
+            }
+            LOG_ERROR("CR error: %s (status %d), thread %u isolated (error_suspend).\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            t->err_count++;
+            t->end_time = get_cycles();
+            return NULL;
+        }
+
+        /* Wait for the peer's reply send: one recv CQE per round trip. */
+        uint64_t reply_deadline = get_cycles() +
+                                  (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_r[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 get_cycles() < reply_deadline &&
+                 (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
+
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc_r, thread %u.\n", id);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+        if (cqe_cnt == 0) {
+            if (!run_ctx->abort && !g_exit_flag) {
+                LOG_ERROR("Ping-pong peer timeout (no reply for %ds), thread %u.\n",
+                          PINGPONG_PEER_TIMEOUT_S, id);
+                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            }
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(run_ctx->abort ? -1 : 0);
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            LOG_ERROR("CR error on reply: %s (status %d), thread %u.\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+
+        uint64_t tcompleted = get_cycles();
+        /* Round trip = send + peer turnaround + reply send; sample = RT/2. */
+        uint64_t delta = (tcompleted - tposted) / 2;
+
+        if (collecting) {
+            hist_add(&t->hist, delta);
+            top3_update(t->top_delta, delta);
+            if (delta < t->interval_min) {
+                t->interval_min = delta;
+            }
+            if (delta > t->interval_max) {
+                t->interval_max = delta;
+            }
+        }
+
+        /* Replenish the consumed receive before the next round's reply. */
+        if (pingpong_post_recv(ctx, cfg, id) != 0) {
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+
+        scnt++;
+
+        if (__atomic_load_n(&t->snap_request, __ATOMIC_ACQUIRE)) {
+            t->snap = t->hist;
+            t->snap.min_delta = t->interval_min;
+            t->snap.max_delta = t->interval_max;
+            t->interval_min = (uint64_t)-1;
+            t->interval_max = 0;
+            __atomic_store_n(&t->snap_ready, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&t->snap_request, 0, __ATOMIC_RELAXED);
+        }
+
+        if (cfg->time_type.bs.iterations == 1 && scnt >= cfg->iters) {
+            break;
+        }
+    }
+
+    t->end_time = get_cycles();
+    return NULL;
+}
+
+/* Server send ping-pong worker: wait for the client's send (recv CQE), post
+ * the same-size reply send, drain the send CQE, replenish the receive. */
+static void *pingpong_server_worker_send(void *arg)
+{
+    bench_thread_arg_t *t = (bench_thread_arg_t *)arg;
+    perftest_context_t *ctx = t->ctx;
+    perftest_config_t *cfg = t->cfg;
+    run_test_ctx_t *run_ctx = &ctx->run_ctx;
+    uint32_t id = t->jetty_start;
+
+    urma_status_t status;
+    urma_cr_t cr;
+    uint64_t rcnt = 0;
+
+    urma_jfs_wr_t *wr = &run_ctx->jfs_wr[id];
+
+    t->start_time = get_cycles();
+
+    while (1) {
+        if (run_ctx->abort || g_exit_flag) {
+            break;
+        }
+        if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
+            break;
+        }
+        if (cfg->time_type.bs.iterations == 1 && rcnt >= cfg->iters) {
+            break;
+        }
+
+        uint64_t reply_deadline = get_cycles() +
+                                  (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
+        int cqe_cnt;
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_r[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 get_cycles() < reply_deadline &&
+                 (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
+
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc_r, thread %u.\n", id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+        if (cqe_cnt == 0) {
+            if (!run_ctx->abort && !g_exit_flag &&
+                !(cfg->time_type.bs.iterations == 1 && rcnt >= cfg->iters)) {
+                LOG_ERROR("Ping-pong client timeout (no request for %ds), thread %u.\n",
+                          PINGPONG_PEER_TIMEOUT_S, id);
+                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            }
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        wr->flag.bs.complete_enable = 1;
+        urma_jfs_wr_t *bad_wr = NULL;
+        if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
+            status = urma_post_jfs_wr(ctx->jfs[id], wr, &bad_wr);
+        } else {
+            status = urma_post_jetty_send_wr(ctx->jetty[id], wr, &bad_wr);
+        }
+        if (status != URMA_SUCCESS) {
+            LOG_ERROR("Failed to post reply WR, thread %u, rcnt %lu.\n", id, rcnt);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        do {
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        if (pingpong_post_recv(ctx, cfg, id) != 0) {
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        rcnt++;
+    }
+
+    t->end_time = get_cycles();
+    return NULL;
+}
+
 static void *recv_server_worker(void *arg)
 {
     bench_thread_arg_t *t = (bench_thread_arg_t *)arg;
@@ -725,6 +1353,17 @@ static void print_sequential_report_from_data(const sequential_report_data_t *da
     }
 }
 
+/* Select the per-thread worker by mode and semantics: ping-pong replaces the
+ * timing anchor (peer's same-size response) while inheriting the sequential
+ * skeleton (rate limiting, duration state machine, histogram collection). */
+static void *pingpong_worker_select(perftest_config_t *cfg)
+{
+    if (cfg->mode != PERFTEST_MODE_PINGPONG) {
+        return sequential_worker;
+    }
+    return (cfg->api_type == PERFTEST_SEND) ? pingpong_worker_send : pingpong_worker_write;
+}
+
 static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg)
 {
     uint32_t i;
@@ -733,6 +1372,36 @@ static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg
     ret = prepare_jfs_wr(ctx, cfg);
     if (ret != 0) {
         return -1;
+    }
+
+    /* Ping-pong send: the client receives the peer's same-size replies, so
+     * the receive ring must be prepared and posted before the first send.
+     * Both sides pre-post before the sync rendezvous, mirroring send_lat. */
+    if (cfg->mode == PERFTEST_MODE_PINGPONG && cfg->api_type == PERFTEST_SEND) {
+        ret = prepare_jfr_wr(ctx, cfg);
+        if (ret != 0) {
+            destroy_jfs_wr(ctx);
+            return -1;
+        }
+        for (i = 0; i < cfg->jettys; i++) {
+            if (pingpong_post_recv(ctx, cfg, i) != 0) {
+                destroy_jfr_wr(ctx);
+                destroy_jfs_wr(ctx);
+                return -1;
+            }
+        }
+    }
+
+    /* Ping-pong write: initialize the memory-polling sync bytes before the
+     * rendezvous so no stale/garbage value can false-trigger the first
+     * exchange; the sequence starts at 1 (see the workers). */
+    if (cfg->mode == PERFTEST_MODE_PINGPONG && cfg->api_type == PERFTEST_WRITE) {
+        for (i = 0; i < cfg->jettys; i++) {
+            uint64_t recv_base, src_base;
+            pingpong_buf_bases(ctx, cfg, i, &recv_base, &src_base);
+            *(volatile char *)(recv_base + cfg->size - 1) = (char)-1;
+            *(volatile char *)(src_base + cfg->size - 1) = 0;
+        }
     }
 
     if (cfg->warm_up && perform_warm_up(ctx, cfg) != 0) {
@@ -798,8 +1467,9 @@ static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg
         inf_print_on = true;
     }
 
+    void *(*worker_fn)(void *) = pingpong_worker_select(cfg);
     for (i = 0; i < cfg->threads; i++) {
-        if (pthread_create(&args[i].tid, NULL, sequential_worker, &args[i]) != 0) {
+        if (pthread_create(&args[i].tid, NULL, worker_fn, &args[i]) != 0) {
             if (inf_print_on) {
                 inf_stop = 1;
                 (void)pthread_join(print_tid, NULL);
@@ -917,6 +1587,9 @@ static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg
         }
     }
 
+    if (cfg->mode == PERFTEST_MODE_PINGPONG && cfg->api_type == PERFTEST_SEND) {
+        destroy_jfr_wr(ctx);
+    }
     destroy_jfs_wr(ctx);
     free(args);
     return 0;
@@ -978,8 +1651,9 @@ static int run_sweep_client(perftest_context_t *ctx, perftest_config_t *cfg)
             hist_init(&args[i].hist);
         }
 
+        void *(*worker_fn)(void *) = pingpong_worker_select(cfg);
         for (i = 0; i < cfg->threads; i++) {
-            if (pthread_create(&args[i].tid, NULL, sequential_worker, &args[i]) != 0) {
+            if (pthread_create(&args[i].tid, NULL, worker_fn, &args[i]) != 0) {
                 LOG_ERROR("Failed to create thread %u in sweep step %u.\n", i, s);
                 for (uint32_t j = 0; j < i; j++) {
                     pthread_join(args[j].tid, NULL);
@@ -1272,6 +1946,132 @@ static int run_recv_server_mt(perftest_context_t *ctx, perftest_config_t *cfg, b
     return 0;
 }
 
+/* One ping-pong server round: prepare response WRs (and the receive ring for
+ * send), initialize the sync bytes (write), rendezvous with the client, run
+ * the response workers to completion, then clean up. The caller performs the
+ * sync_after rendezvous and the report exchange afterwards. */
+static int run_pingpong_server_round(perftest_context_t *ctx, perftest_config_t *cfg)
+{
+    uint32_t i;
+    int ret = -1;
+    bool is_send = (cfg->api_type == PERFTEST_SEND);
+
+    if (prepare_jfs_wr(ctx, cfg) != 0) {
+        return -1;
+    }
+
+    if (is_send) {
+        /* Pre-post the receive ring before the rendezvous so the client's
+         * first send cannot hit an empty RQ (send_lat ordering). */
+        if (prepare_jfr_wr(ctx, cfg) != 0) {
+            goto destroy_jfs;
+        }
+        for (i = 0; i < cfg->jettys; i++) {
+            if (pingpong_post_recv(ctx, cfg, i) != 0) {
+                goto destroy_jfr;
+            }
+        }
+    } else {
+        for (i = 0; i < cfg->jettys; i++) {
+            uint64_t recv_base, src_base;
+            pingpong_buf_bases(ctx, cfg, i, &recv_base, &src_base);
+            *(volatile char *)(recv_base + cfg->size - 1) = (char)-1;
+            *(volatile char *)(src_base + cfg->size - 1) = 0;
+        }
+    }
+
+    for (i = 0; i < cfg->pair_num; i++) {
+        if (sync_time(cfg, i, g_seq_sync_before[cfg->api_type]) != 0) {
+            goto destroy_jfr;
+        }
+    }
+
+    if (cfg->time_type.bs.duration == 1) {
+        update_duration_state(ctx, cfg);
+    }
+
+    double cpu_mhz = get_cpu_mhz(false);
+    bench_thread_arg_t *args = calloc(cfg->threads, sizeof(bench_thread_arg_t));
+    if (args == NULL) {
+        goto destroy_jfr;
+    }
+    for (i = 0; i < cfg->threads; i++) {
+        args[i].cfg = cfg;
+        args[i].ctx = ctx;
+        args[i].thread_id = i;
+        args[i].jetty_start = i;
+        args[i].jetty_count = 1;
+        args[i].cpu_mhz = cpu_mhz;
+    }
+
+    /* -y: peer-exit ('Q') and local SIGINT detection so the response workers
+     * stop when the client leaves; counters disabled (server reports come
+     * from the client's exchange data). */
+    volatile int ctrl_stop = 0;
+    seq_inf_ctrl_ctx_t cc = {0};
+    pthread_t ctrl_tid;
+    bool ctrl_on = false;
+    if (cfg->time_type.bs.infinite == 1) {
+        g_exit_flag = 0;
+        (void)signal(SIGINT, seq_catch_sigint);
+        cc.ctx = ctx;
+        cc.cfg = cfg;
+        cc.recv_count = NULL;
+        cc.period_ms = 100;
+        cc.stop = &ctrl_stop;
+        if (pthread_create(&ctrl_tid, NULL, seq_infinite_server_ctrl, &cc) != 0) {
+            (void)signal(SIGINT, SIG_DFL);
+            free(args);
+            goto destroy_jfr;
+        }
+        ctrl_on = true;
+    }
+
+    void *(*worker_fn)(void *) = is_send ? pingpong_server_worker_send : pingpong_server_worker_write;
+    for (i = 0; i < cfg->threads; i++) {
+        if (pthread_create(&args[i].tid, NULL, worker_fn, &args[i]) != 0) {
+            LOG_ERROR("Failed to create pingpong server thread %u.\n", i);
+            if (ctrl_on) {
+                ctrl_stop = 1;
+                (void)pthread_join(ctrl_tid, NULL);
+                (void)signal(SIGINT, SIG_DFL);
+            }
+            for (uint32_t j = 0; j < i; j++) {
+                pthread_join(args[j].tid, NULL);
+            }
+            free(args);
+            goto destroy_jfr;
+        }
+    }
+
+    void *thread_ret;
+    int worker_err = 0;
+    for (i = 0; i < cfg->threads; i++) {
+        (void)pthread_join(args[i].tid, &thread_ret);
+        if (thread_ret != NULL) {
+            worker_err = -1;
+        }
+    }
+
+    if (ctrl_on) {
+        ctrl_stop = 1;
+        void *ctrl_ret;
+        (void)pthread_join(ctrl_tid, &ctrl_ret);
+        (void)signal(SIGINT, SIG_DFL);
+    }
+
+    free(args);
+    ret = worker_err;
+
+destroy_jfr:
+    if (is_send) {
+        destroy_jfr_wr(ctx);
+    }
+destroy_jfs:
+    destroy_jfs_wr(ctx);
+    return ret;
+}
+
 int bench_run_sequential(perftest_context_t *ctx, perftest_config_t *cfg)
 {
     uint32_t i;
@@ -1292,6 +2092,41 @@ int bench_run_sequential(perftest_context_t *ctx, perftest_config_t *cfg)
         cfg->sweep_steps = total_rounds;
 
         if (cfg->cmd == PERFTEST_SEND_BW) {
+            if (cfg->mode == PERFTEST_MODE_PINGPONG) {
+                /* Ping-pong send server: receive the client's message, post a
+                 * same-size reply. cfg->size must track the -a rounds because
+                 * the reply length has to match the request. */
+                uint32_t rounds = (cfg->all == true) ? cfg->order : 1;
+                for (uint32_t r = 0; r < rounds; r++) {
+                    if (cfg->all == true) {
+                        cfg->size = 1U << (r + 1);
+                    }
+                    if (r > 0 && recreate_jetty(ctx, cfg) != 0) {
+                        LOG_ERROR("Failed to recreate jetty, round: %u.\n", r);
+                        return -1;
+                    }
+                    int ret = run_pingpong_server_round(ctx, cfg);
+                    if (ret != 0) {
+                        return -1;
+                    }
+                    for (i = 0; i < cfg->pair_num; i++) {
+                        if (sync_time(cfg, i, g_seq_sync_after[cfg->api_type]) != 0) {
+                            return -1;
+                        }
+                        sequential_report_data_t local = {0};
+                        sequential_report_data_t remote = {0};
+                        if (sync_data(cfg, i, sizeof(sequential_report_data_t),
+                                      (char *)&local, (char *)&remote) != 0) {
+                            return -1;
+                        }
+                        if (cfg->time_type.bs.infinite == 0) {
+                            print_sequential_report_from_data(&remote, cfg,
+                                                              (cfg->all == true) ? (r == 0) : true);
+                        }
+                    }
+                }
+                return 0;
+            }
             uint32_t rounds = (cfg->all == true) ? cfg->order : 1;
             for (uint32_t r = 0; r < rounds; r++) {
                 int ret = 0;
@@ -1368,10 +2203,24 @@ err_destroy_jfr_wr:
                       srv_unit_str);
         }
         for (uint32_t s = 0; s < loop_count; s++) {
-            for (i = 0; i < cfg->pair_num; i++) {
-                if (sync_time(cfg, i, g_seq_sync_before[cfg->api_type]) != 0) {
+            if (cfg->mode == PERFTEST_MODE_PINGPONG) {
+                /* Ping-pong write server: run the response workers inside the
+                 * sync window. cfg->size tracks the -a rounds because the
+                 * response length and the sync position depend on it. */
+                if (cfg->all == true) {
+                    cfg->size = 1U << (s + 1);
+                }
+                if (run_pingpong_server_round(ctx, cfg) != 0) {
                     return -1;
                 }
+            } else {
+                for (i = 0; i < cfg->pair_num; i++) {
+                    if (sync_time(cfg, i, g_seq_sync_before[cfg->api_type]) != 0) {
+                        return -1;
+                    }
+                }
+            }
+            for (i = 0; i < cfg->pair_num; i++) {
                 if (sync_time(cfg, i, g_seq_sync_after[cfg->api_type]) != 0) {
                     return -1;
                 }

@@ -510,7 +510,8 @@ void print_cfg(const perftest_config_t *cfg)
 
     if (cfg->type == PERFTEST_BW) {
         LOG_QUIET(" BW mode             : %s\n",
-                  cfg->mode == PERFTEST_MODE_SEQUENTIAL ? "sequential" : "pipeline");
+                  cfg->mode == PERFTEST_MODE_SEQUENTIAL ? "sequential" :
+                  (cfg->mode == PERFTEST_MODE_PINGPONG ? "pingpong" : "pipeline"));
         LOG_QUIET(" Threads             : %u\n", cfg->threads);
         if (cfg->qps > 0) {
             LOG_QUIET(" QPS_target          : %lu (threads x qps)\n",
@@ -1199,8 +1200,10 @@ int perftest_parse_args(int argc, char *argv[], perftest_config_t *cfg)
                     cfg->mode = PERFTEST_MODE_SEQUENTIAL;
                 } else if (strcmp(optarg, "pipeline") == 0) {
                     cfg->mode = PERFTEST_MODE_PIPELINE;
+                } else if (strcmp(optarg, "pingpong") == 0) {
+                    cfg->mode = PERFTEST_MODE_PINGPONG;
                 } else {
-                    LOG_ERROR("Invalid mode: %s, use sequential or pipeline.\n", optarg);
+                    LOG_ERROR("Invalid mode: %s, use sequential, pipeline or pingpong.\n", optarg);
                     return -1;
                 }
                 break;
@@ -1799,22 +1802,25 @@ int check_local_cfg(perftest_config_t *cfg)
     /* send_bw server + share_jfr + multi-thread: set jettys_pre_jfr=1 so each jetty
        gets its own jfr and JFC, enabling per-thread recv_server_worker polling. */
     if (cfg->server_ip == NULL && cfg->cmd == PERFTEST_SEND_BW && cfg->threads > 1 &&
-        cfg->mode == PERFTEST_MODE_SEQUENTIAL && cfg->share_jfr == true &&
+        (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG) &&
+        cfg->share_jfr == true &&
         cfg->jettys_pre_jfr != 1) {
         cfg->jettys_pre_jfr = 1;
     }
 
     /* --mode only for BW tests */
-    if (cfg->type != PERFTEST_BW && cfg->mode == PERFTEST_MODE_PIPELINE) {
-        LOG_ERROR("--mode pipeline is only for BW tests.\n");
+    if (cfg->type != PERFTEST_BW &&
+        (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->mode == PERFTEST_MODE_PINGPONG)) {
+        LOG_ERROR("--mode pipeline/pingpong is only for BW tests.\n");
         exit(1);
     }
 
     /* --bidirection not supported with sequential, multi-thread, or pipeline latency collection */
-    if (cfg->bidirection && (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->threads > 1 ||
+    if (cfg->bidirection && (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG ||
+        cfg->threads > 1 ||
         (cfg->mode == PERFTEST_MODE_PIPELINE && cfg->bw_only == false))) {
-        LOG_ERROR("--bidirection is not supported with --mode sequential, --threads > 1, "
-                  "or pipeline latency collection.\n");
+        LOG_ERROR("--bidirection is not supported with --mode sequential, --mode pingpong, "
+                  "--threads > 1, or pipeline latency collection.\n");
         exit(1);
     }
 
@@ -1876,6 +1882,19 @@ int check_local_cfg(perftest_config_t *cfg)
                       "cannot match time-based sweep).\n");
             exit(1);
         }
+        if (cfg->mode == PERFTEST_MODE_PINGPONG) {
+            if (cfg->cmd == PERFTEST_SEND_BW) {
+                LOG_ERROR("--mode pingpong does not support send_bw sweep "
+                          "(the reply loop is lockstep, not count-based).\n");
+                exit(1);
+            }
+            if (cfg->all == true) {
+                LOG_ERROR("--mode pingpong sweep only supports a single size: the server "
+                          "cannot derive the per-round message size of a size-sweep "
+                          "combination.\n");
+                exit(1);
+            }
+        }
         if (cfg->mode == PERFTEST_MODE_PIPELINE) {
             LOG_ERROR("--sweep is only supported in sequential mode "
                       "(pipeline worker has no time limit support).\n");
@@ -1884,9 +1903,10 @@ int check_local_cfg(perftest_config_t *cfg)
     }
 
     /* sequential mode settings */
-    if (cfg->type == PERFTEST_BW && cfg->mode == PERFTEST_MODE_SEQUENTIAL) {
+    if (cfg->type == PERFTEST_BW &&
+        (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG)) {
         if (cfg->jfs_depth != 1 || cfg->cq_mod != 1 || cfg->jfs_post_list != 1 || cfg->jfr_post_list != 1) {
-            LOG_INFO("sequential mode: jfs_depth/cq_mod/jfs_post_list/jfr_post_list forced to 1 "
+            LOG_INFO("sequential/pingpong mode: jfs_depth/cq_mod/jfs_post_list/jfr_post_list forced to 1 "
                      "(per-packet latency requires 1 WR in flight). "
                      "Use --mode pipeline for deep queues.\n");
         }
@@ -1896,6 +1916,24 @@ int check_local_cfg(perftest_config_t *cfg)
         cfg->jfs_post_list = 1;
         if (cfg->bw_only == false && cfg->time_type.bs.duration != 1) {
             cfg->no_peak = false;
+        }
+    }
+
+    /* ping-pong mode: scope and sync-point constraints. The latency samples are
+     * round-trip/2 (write_lat/send_lat semantics); the peer replies with a
+     * same-size packet detected via the payload's last byte (write) or a recv
+     * CQE (send). */
+    if (cfg->mode == PERFTEST_MODE_PINGPONG) {
+        if (cfg->cmd != PERFTEST_WRITE_BW && cfg->cmd != PERFTEST_SEND_BW) {
+            LOG_ERROR("--mode pingpong is only supported for write_bw and send_bw "
+                      "(read/atomic BW completion time already matches the LAT semantics).\n");
+            exit(1);
+        }
+        if (cfg->min_size != 0 || cfg->max_size != 0) {
+            LOG_ERROR("--mode pingpong is not supported with random IO size "
+                      "(--min_size/--max_size): variable write lengths break the "
+                      "fixed payload sync position.\n");
+            exit(1);
         }
     }
 

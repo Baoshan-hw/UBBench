@@ -10,7 +10,7 @@ UBBench 是用于 URMA 时延和带宽测试的性能工具，基于 urma_perfte
 - [快速开始](#快速开始)
 - [特性](#特性)
   - [时延直方图](#时延直方图)
-  - [两种带宽模式](#两种带宽模式)
+  - [带宽模式](#带宽模式)
 - [命令](#命令)
 - [参数](#参数)
   - [新增参数](#新增参数)
@@ -101,19 +101,24 @@ sequential 模式逐包采集 WR 完成时延（`tcompleted - tposted`），写�
 - **内存开销**：每线程约 56KB；多线程在结束时通过 `hist_merge` 合并为全局直方图后输出分位数。
 - **精度说明**：BW 模式的时延是 WR 完成时间（post → CQE），不除以 2，测量方式与 `read_lat`/`atomic_lat` 一致（`rtt_factor=1`）。区别于 `write_lat`/`send_lat` 的 ping-pong 模型（`rtt_factor=2`，报告 RTT/2 单向估算）。如需对标 urma_perftest LAT 基线，使用 `*_lat` 命令。
 
-### 两种带宽模式
+### 带宽模式
 
-| | 顺序模式（sequential，默认） | 流水线模式（pipeline） |
-|---|---|---|
-| 发包方式 | post 1 WR → poll 1 CQE → QPS 间隔 → post 下一个 | post 满队列(128) → 批量 poll(16) → 重复 |
-| jfs_depth | 1（强制） | 128（默认） |
-| cq_mod | 1（强制） | 100（默认） |
-| 时延采集 | 逐包精确（tcompleted - tposted → hist） | user_ctx 携带时戳，CQE 回传 |
-| `--qps` | 支持 | 不支持 |
-| `--sweep` | 支持 | 不支持 |
-| `--bw-only` | 可关闭时延采集 | 可关闭时延采集 |
-| `-y（infinite） | 支持（含多线程） | 支持（仅单线程） |
-| 等价 urma_perftest | 否 | `--mode pipeline --bw-only` 等价 |
+| | 顺序模式（sequential，默认） | 流水线模式（pipeline） | 乒乓模式（pingpong） |
+|---|---|---|---|
+| 发包方式 | post 1 WR → poll 1 CQE → QPS 间隔 → post 下一个 | post 满队列(128) → 批量 poll(16) → 重复 | post → 等对端同尺寸回包 → post 下一个（锁步往返） |
+| jfs_depth | 1（强制） | 128（默认） | 1（强制） |
+| cq_mod | 1（强制） | 100（默认） | 1（强制） |
+| 时延采集 | 逐包完成时间（post→CQE，含 ACK 回程） | user_ctx 携带时戳，CQE 回传 | **往返÷2（单程估算，与 write_lat/send_lat 同口径）** |
+| 时延可对标 `*_lat` | 否（口径不同） | 否 | **是** |
+| `--qps` | 支持 | 不支持 | 支持（限速下的乒乓时延分布） |
+| `--sweep` | 支持 | 不支持 | 支持（单尺寸，扫 RTT-负载拐点） |
+| `--bw-only` | 可关闭时延采集 | 可关闭时延采集 | 同左 |
+| `-y（infinite） | 支持（含多线程） | 支持（仅单线程） | 支持（含多线程） |
+| 适用命令 | 全部 BW | 全部 BW | **仅 write_bw / send_bw** |
+| 带宽语义 | 前向满带宽 | 前向满带宽 | **前向（大包 ≈ 半线速：回程占对向链路，物理固有）** |
+| QPS 语义 | 包/秒 | 包/秒 | **往返/秒（自然上限 1/(2L+2D)）** |
+
+> pingpong 模式下 `--min_size/--max_size`（随机 IO）、`--sweep -a` 组合不支持；`-B`、深度类参数的既有约束自动继承。write 的回包检测用内存轮询（payload 末字节序号），send 用 recv CQE。
 
 ## 命令
 
@@ -139,7 +144,7 @@ Command syntax:
 
 ```
 Options (ub_bench extensions):
-  --mode <mode>               BW test mode: sequential(default) or pipeline.
+  --mode <mode>               BW test mode: sequential(default), pipeline or pingpong.
   --threads <N>               Worker thread count, default 1. Each thread owns a jetty+JFC.
   --qps <Q>                   Per-thread QPS (0=unlimited), BW sequential mode only.
                               Total QPS = threads * qps.
@@ -402,6 +407,6 @@ sequential 模式与 pipeline 模式的输出格式不同：
 
 ### 时延语义
 
-BW 模式的时延是 WR 完成时间（post → CQE），不除以 2，测量方式与 `read_lat`/`atomic_lat` 一致（`rtt_factor=1`）。区别于 `write_lat`/`send_lat` 的 ping-pong 模型（`rtt_factor=2`，报告 RTT/2 单向估算）。如需对标 urma_perftest LAT 基线，使用 `*_lat` 命令。
+BW 模式的时延是 WR 完成时间（post → CQE），不除以 2，测量方式与 `read_lat`/`atomic_lat` 一致（`rtt_factor=1`）。区别于 `write_lat`/`send_lat` 的 ping-pong 模型（`rtt_factor=2`，报告 RTT/2 单向估算）。如需对标 urma_perftest LAT 基线，使用 `*_lat` 命令，或 `--mode pingpong`（往返÷2，与 `write_lat`/`send_lat` 同口径）。
 
 

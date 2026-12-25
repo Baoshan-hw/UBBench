@@ -56,7 +56,7 @@ static int run_test(perftest_context_t *ctx, perftest_config_t *cfg)
             }
             break;
         case PERFTEST_WRITE_BW:
-            if (cfg->mode == PERFTEST_MODE_SEQUENTIAL) {
+            if (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG) {
                 ret = bench_run_sequential(ctx, cfg);
             } else {
                 ret = run_write_bw(ctx, cfg);
@@ -70,7 +70,7 @@ static int run_test(perftest_context_t *ctx, perftest_config_t *cfg)
             }
             break;
         case PERFTEST_SEND_BW:
-            if (cfg->mode == PERFTEST_MODE_SEQUENTIAL) {
+            if (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG) {
                 ret = bench_run_sequential(ctx, cfg);
             } else {
                 ret = run_send_bw(ctx, cfg);

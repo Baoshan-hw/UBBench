@@ -111,7 +111,8 @@
 
 typedef enum perftest_mode {
     PERFTEST_MODE_SEQUENTIAL,
-    PERFTEST_MODE_PIPELINE
+    PERFTEST_MODE_PIPELINE,
+    PERFTEST_MODE_PINGPONG
 } perftest_mode_t;
 
 #define PERFTEST_DEF_THREADS        (1)
