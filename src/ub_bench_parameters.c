@@ -1789,14 +1789,17 @@ int check_local_cfg(perftest_config_t *cfg)
         cfg->jettys = cfg->threads;
     }
 
-    /* send_bw server: pipeline/credit/jfce modes use run_once_bw_recv (shared jfc_r[0]),
-       force threads=1 so JFCs are shared. Sequential mode (without credit/jfce) supports
-       multi-threaded recv via per-jetty JFC + recv_server_worker. jettys stays at client's value.
-       Ping-pong is excluded: its server workers own per-lane JFCs/jfce events, the reset
-       would break the per-lane worker pairing. */
+    /* send_bw server: pipeline/credit modes use run_once_bw_recv (shared jfc_r[0]),
+       force threads=1 so JFCs are shared. Sequential mode (without credit) supports
+       multi-threaded recv via per-jetty JFC + recv_server_worker -- including -e:
+       each worker waits on its own jfce_r[id] (per-lane jfce objects are created
+       when threads > 1) and replenishes its own lane's receive ring. Credit stays
+       in the reset: its notify posting is only implemented in run_once_bw_recv.
+       jettys stays at client's value. Ping-pong is excluded: its server workers
+       own per-lane JFCs/jfce events, the reset would break the pairing. */
     if (cfg->server_ip == NULL && cfg->cmd == PERFTEST_SEND_BW && cfg->threads > 1 &&
         cfg->mode != PERFTEST_MODE_PINGPONG &&
-        (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->enable_credit || cfg->use_jfce)) {
+        (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->enable_credit)) {
         LOG_INFO("send_bw server: --threads reset to 1 (pipeline/credit/event requires shared CQ), jettys=%u.\n",
                   cfg->jettys);
         cfg->threads = 1;
