@@ -1800,7 +1800,7 @@ int check_local_cfg(perftest_config_t *cfg)
     if (cfg->server_ip == NULL && cfg->cmd == PERFTEST_SEND_BW && cfg->threads > 1 &&
         cfg->mode != PERFTEST_MODE_PINGPONG &&
         (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->enable_credit)) {
-        LOG_INFO("send_bw server: --threads reset to 1 (pipeline/credit/event requires shared CQ), jettys=%u.\n",
+        LOG_INFO("send_bw server: --threads reset to 1 (pipeline/credit requires shared CQ), jettys=%u.\n",
                   cfg->jettys);
         cfg->threads = 1;
     }
