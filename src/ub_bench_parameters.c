@@ -1935,6 +1935,16 @@ int check_local_cfg(perftest_config_t *cfg)
                       "fixed payload sync position.\n");
             exit(1);
         }
+        /* All ping-pong workers are busy-poll/spin (no event waits); -e would
+         * only silently create unused jfce objects -- and the send_bw server
+         * thread reset below (shared-CQ requirement) would break the
+         * per-lane worker pairing. */
+        if (cfg->use_jfce == true) {
+            LOG_ERROR("--mode pingpong workers are busy-polling; -e (jfc event) "
+                      "has no effect and is rejected to avoid the send_bw server "
+                      "thread reset breaking the lane pairing.\n");
+            exit(1);
+        }
     }
 
     /* pipeline mode + !bw_only: force cq_mod=1 for latency collection */
