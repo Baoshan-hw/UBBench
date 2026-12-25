@@ -175,7 +175,7 @@ static uint32_t get_rqe_prefill_multiple_duplex(
     return 1;
 }
 
-static int wait_jfc_event(urma_jfce_t *jfce, int timeout)
+int wait_jfc_event(urma_jfce_t *jfce, int timeout)
 {
     urma_jfc_t *jfc;
     int ret = urma_wait_jfc(jfce, 1, timeout, &jfc);

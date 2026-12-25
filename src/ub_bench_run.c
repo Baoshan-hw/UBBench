@@ -367,6 +367,23 @@ static void *sequential_worker(void *arg)
 
         int cqe_cnt;
         do {
+            /* -e: block on the completion event instead of busy-polling. The
+             * wait timeout follows the same semantics as the classic paths
+             * (hard error unless an exit condition is set). Note the event
+             * wake-up latency lands in the per-packet latency sample -- the
+             * documented cost of choosing -e. */
+            if (cfg->use_jfce == true) {
+                if (wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
+                    if (!run_ctx->abort && !g_exit_flag &&
+                        !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
+                        LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
+                        t->end_time = get_cycles();
+                        return (void *)(intptr_t)(-1);
+                    }
+                    cqe_cnt = 0;
+                    break;
+                }
+            }
             cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
@@ -1125,6 +1142,13 @@ static void *recv_server_worker(void *arg)
             }
         }
 
+        if (cfg->use_jfce == true) {
+            /* -e: block on the receive event instead of busy-polling. On wait
+             * failure (timeout/peer gone), fall through to the poll; the
+             * wall-clock idle check below detects a dead peer. */
+            (void)wait_jfc_event(ctx->jfce_r[id], cfg->wait_jfc_timeout);
+        }
+
         int cqe_cnt = urma_poll_jfc(ctx->jfc_r[id], PERFTEST_POLL_BATCH, cr);
         if (cqe_cnt < 0) {
             LOG_ERROR("Failed to poll jfc_r, thread %u.\n", id);
@@ -1136,7 +1160,10 @@ static void *recv_server_worker(void *arg)
         if (cqe_cnt > 0) {
             last_recv_time = time(NULL);
             idle_count = 0;
-        } else if (++idle_count % 1000000 == 0) {
+        } else if (cfg->use_jfce == true || ++idle_count % 1000000 == 0) {
+            /* Under -e each empty iteration already costs a wait timeout
+             * (>= wait_jfc_timeout), so check the wall clock directly
+             * instead of waiting for the busy-poll iteration counter. */
             if (time(NULL) - last_recv_time > 10) {
                 if (__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1)) {
                     LOG_ERROR("Timeout: no data for 10s, peer may have disconnected.\n");

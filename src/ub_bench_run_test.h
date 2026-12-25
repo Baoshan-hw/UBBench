@@ -38,5 +38,6 @@ void destroy_jfr_wr(perftest_context_t *ctx);
 int prepare_credit_wr(perftest_context_t *ctx, perftest_config_t *cfg);
 void destroy_credit_wr(perftest_context_t *ctx);
 uint64_t get_remote_seg_va(const perftest_context_t *ctx, const perftest_config_t *cfg, uint32_t i);
+int wait_jfc_event(urma_jfce_t *jfce, int timeout);
 
 #endif
