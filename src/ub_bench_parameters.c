@@ -1789,20 +1789,30 @@ int check_local_cfg(perftest_config_t *cfg)
         cfg->jettys = cfg->threads;
     }
 
-    /* send_bw server: pipeline/credit modes use run_once_bw_recv (shared jfc_r[0]),
-       force threads=1 so JFCs are shared. Sequential mode (without credit) supports
-       multi-threaded recv via per-jetty JFC + recv_server_worker -- including -e:
-       each worker waits on its own jfce_r[id] (per-lane jfce objects are created
-       when threads > 1) and replenishes its own lane's receive ring. Credit stays
-       in the reset: its notify posting is only implemented in run_once_bw_recv.
-       jettys stays at client's value. Ping-pong is excluded: its server workers
-       own per-lane JFCs/jfce events, the reset would break the pairing. */
+    /* send_bw server: only pipeline mode forces threads=1 on the server. The
+       pipeline recv engine and the credit notify posting both live in the
+       single-threaded run_once_bw_recv path (pipeline is the only mode where
+       the client actually consumes credit -- its deep-queue loop gates on the
+       swinow check). Sequential/ping-pong keep multi-threaded recv via
+       per-jetty JFC + recv_server_worker; credit there is inert (the
+       lockstep/ping-pong clients never gate on it), so resetting threads
+       would only degrade parallelism for no functional gain. jettys stays
+       at client's value. */
     if (cfg->server_ip == NULL && cfg->cmd == PERFTEST_SEND_BW && cfg->threads > 1 &&
-        cfg->mode != PERFTEST_MODE_PINGPONG &&
-        (cfg->mode == PERFTEST_MODE_PIPELINE || cfg->enable_credit)) {
-        LOG_INFO("send_bw server: --threads reset to 1 (pipeline/credit requires shared CQ), jettys=%u.\n",
+        cfg->mode == PERFTEST_MODE_PIPELINE) {
+        LOG_INFO("send_bw server: --threads reset to 1 (pipeline recv engine is single-threaded), jettys=%u.\n",
                   cfg->jettys);
         cfg->threads = 1;
+    }
+
+    /* Credit is only functional in pipeline mode: the client-side gating
+       (swinow check) exists only in the pipeline loop. Warn instead of
+       silently half-activating in sequential/ping-pong. */
+    if (cfg->enable_credit == true && cfg->cmd == PERFTEST_SEND_BW &&
+        cfg->mode != PERFTEST_MODE_PIPELINE) {
+        LOG_ERROR("Warning: --enable_credit flow control only takes effect in pipeline mode; "
+                  "the %s client never gates on credit notifications.\n",
+                  cfg->mode == PERFTEST_MODE_PINGPONG ? "ping-pong" : "sequential");
     }
 
     /* send_bw server + share_jfr + multi-thread: set jettys_pre_jfr=1 so each jetty
