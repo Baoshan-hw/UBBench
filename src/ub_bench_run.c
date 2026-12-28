@@ -1431,21 +1431,16 @@ static int run_sequential_client(perftest_context_t *ctx, perftest_config_t *cfg
         return -1;
     }
 
-    /* Ping-pong send: the client receives the peer's same-size replies, so
-     * the receive ring must be prepared and posted before the first send.
-     * Both sides pre-post before the sync rendezvous, mirroring send_lat. */
+    /* Ping-pong send: the client receives the peer's same-size replies.
+     * prepare_jfr_wr already pre-fills the entire receive ring (the
+     * size_per_jetty loop in it posts jfr_depth recvs), so no extra
+     * pre-posting here -- one more post would overflow the RQ. The workers
+     * replenish one-for-one per consumed reply CQE. */
     if (cfg->mode == PERFTEST_MODE_PINGPONG && cfg->api_type == PERFTEST_SEND) {
         ret = prepare_jfr_wr(ctx, cfg);
         if (ret != 0) {
             destroy_jfs_wr(ctx);
             return -1;
-        }
-        for (i = 0; i < cfg->jettys; i++) {
-            if (pingpong_post_recv(ctx, cfg, i) != 0) {
-                destroy_jfr_wr(ctx);
-                destroy_jfs_wr(ctx);
-                return -1;
-            }
         }
     }
 
@@ -2018,15 +2013,11 @@ static int run_pingpong_server_round(perftest_context_t *ctx, perftest_config_t 
     }
 
     if (is_send) {
-        /* Pre-post the receive ring before the rendezvous so the client's
-         * first send cannot hit an empty RQ (send_lat ordering). */
+        /* prepare_jfr_wr pre-fills the entire receive ring (its size_per_jetty
+         * loop posts jfr_depth recvs per lane) -- do NOT post more here, the
+         * workers replenish one-for-one per consumed request CQE. */
         if (prepare_jfr_wr(ctx, cfg) != 0) {
             goto destroy_jfs;
-        }
-        for (i = 0; i < cfg->jettys; i++) {
-            if (pingpong_post_recv(ctx, cfg, i) != 0) {
-                goto destroy_jfr;
-            }
         }
     } else {
         for (i = 0; i < cfg->jettys; i++) {
