@@ -2071,7 +2071,6 @@ static int run_pingpong_server_round(perftest_context_t *ctx, perftest_config_t 
     if (cfg->time_type.bs.infinite == 1) {
         g_exit_flag = 0;
         (void)signal(SIGINT, seq_catch_sigint);
-        cc.ctx = ctx;
         cc.cfg = cfg;
         cc.recv_count = NULL;
         cc.period_ms = 100;
