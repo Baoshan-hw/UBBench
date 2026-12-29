@@ -1921,13 +1921,21 @@ int check_local_cfg(perftest_config_t *cfg)
     /* sequential mode settings */
     if (cfg->type == PERFTEST_BW &&
         (cfg->mode == PERFTEST_MODE_SEQUENTIAL || cfg->mode == PERFTEST_MODE_PINGPONG)) {
-        if (cfg->jfs_depth != 1 || cfg->cq_mod != 1 || cfg->jfs_post_list != 1 || cfg->jfr_post_list != 1) {
-            LOG_INFO("sequential/pingpong mode: jfs_depth/cq_mod/jfs_post_list/jfr_post_list forced to 1 "
-                     "(per-packet latency requires 1 WR in flight). "
+        /* Send ping-pong keeps cq_mod for send-CQE moderation, mirroring send_lat:
+         * urma_perftest forces cq_mod=1 only for READ/WRITE/ATOMIC_LAT, never for
+         * SEND_LAT. Write ping-pong (like write_lat) still forces per-packet CQEs. */
+        bool force_cq_mod = !(cfg->mode == PERFTEST_MODE_PINGPONG && cfg->cmd == PERFTEST_SEND_BW);
+        if (cfg->jfs_depth != 1 || (force_cq_mod && cfg->cq_mod != 1) ||
+            cfg->jfs_post_list != 1 || cfg->jfr_post_list != 1) {
+            LOG_INFO("sequential/pingpong mode: jfs_depth/jfs_post_list/jfr_post_list forced to 1 "
+                     "(per-packet latency requires 1 WR in flight); "
+                     "cq_mod forced to 1 except send pingpong (send_lat keeps CQ moderation). "
                      "Use --mode pipeline for deep queues.\n");
         }
         cfg->jfs_depth = 1;
-        cfg->cq_mod = 1;
+        if (force_cq_mod) {
+            cfg->cq_mod = 1;
+        }
         cfg->jfr_post_list = 1;
         cfg->jfs_post_list = 1;
         if (cfg->bw_only == false && cfg->time_type.bs.duration != 1) {
