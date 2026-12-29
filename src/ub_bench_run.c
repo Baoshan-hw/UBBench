@@ -883,12 +883,7 @@ static void *pingpong_worker_send(void *arg)
         uint64_t tposted = get_cycles();
         next_deadline = tposted + interval;
 
-        /* send_lat-style CQE moderation: only every cq_mod-th send generates a
-         * send CQE (and only then is the completion waited/poll and its error
-         * checked); the other rounds skip both, like urma_perftest send_lat. */
-        uint64_t send_seq = scnt + 1;
-        bool cqe_round = (send_seq % cfg->cq_mod == 0);
-        wr->flag.bs.complete_enable = cqe_round ? 1 : 0;
+        wr->flag.bs.complete_enable = 1;
 
         urma_jfs_wr_t *bad_wr = NULL;
         if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
@@ -903,51 +898,49 @@ static void *pingpong_worker_send(void *arg)
         }
 
         int cqe_cnt;
-        if (cqe_round) {
-            do {
-                /* -e: block on the send completion event instead of busy-polling. */
-                if (cfg->use_jfce == true) {
-                    if (wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
-                        if (!run_ctx->abort && !g_exit_flag &&
-                            !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
-                            LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
-                            t->end_time = get_cycles();
-                            return (void *)(intptr_t)(-1);
-                        }
-                        cqe_cnt = 0;
-                        break;
+        do {
+            /* -e: block on the send completion event instead of busy-polling. */
+            if (cfg->use_jfce == true) {
+                if (wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
+                    if (!run_ctx->abort && !g_exit_flag &&
+                        !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
+                        LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
+                        t->end_time = get_cycles();
+                        return (void *)(intptr_t)(-1);
+                    }
+                    cqe_cnt = 0;
+                    break;
+                }
+            }
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
+
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            t->end_time = get_cycles();
+            return (void *)(intptr_t)(-1);
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            if (cfg->error_suspend == false) {
+                if (__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1)) {
+                    LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                              cr_status_str((int)cr.status), (int)cr.status, id);
+                    if (cr.status == URMA_CR_RNR_RETRY_CNT_EXC_ERR) {
+                        LOG_ERROR("Hint: receiver buffer exhausted, try increasing -R or reducing --threads.\n");
                     }
                 }
-                cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
-            } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
-                     (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
-
-            if (cqe_cnt < 0) {
-                LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
                 t->end_time = get_cycles();
                 return (void *)(intptr_t)(-1);
             }
-            if (cqe_cnt == 0) {
-                break;
-            }
-            if (cr.status != URMA_CR_SUCCESS) {
-                if (cfg->error_suspend == false) {
-                    if (__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1)) {
-                        LOG_ERROR("CR error: %s (status %d), thread %u.\n",
-                                  cr_status_str((int)cr.status), (int)cr.status, id);
-                        if (cr.status == URMA_CR_RNR_RETRY_CNT_EXC_ERR) {
-                            LOG_ERROR("Hint: receiver buffer exhausted, try increasing -R or reducing --threads.\n");
-                        }
-                    }
-                    t->end_time = get_cycles();
-                    return (void *)(intptr_t)(-1);
-                }
-                LOG_ERROR("CR error: %s (status %d), thread %u isolated (error_suspend).\n",
-                          cr_status_str((int)cr.status), (int)cr.status, id);
-                t->err_count++;
-                t->end_time = get_cycles();
-                return NULL;
-            }
+            LOG_ERROR("CR error: %s (status %d), thread %u isolated (error_suspend).\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            t->err_count++;
+            t->end_time = get_cycles();
+            return NULL;
         }
 
         /* Wait for the peer's reply send: one recv CQE per round trip. */
@@ -1093,18 +1086,7 @@ static void *pingpong_server_worker_send(void *arg)
             break;
         }
 
-        /* Replenish the consumed receive before posting the reply, like send_lat
-         * (the recv ring is re-armed in the recv phase, before the send phase). */
-        if (pingpong_post_recv(ctx, cfg, id) != 0) {
-            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
-            break;
-        }
-
-        /* send_lat-style CQE moderation on the reply send: only every cq_mod-th
-         * reply generates a send CQE; the other rounds skip the wait/poll. */
-        uint64_t reply_seq = rcnt + 1;
-        bool cqe_round = (reply_seq % cfg->cq_mod == 0);
-        wr->flag.bs.complete_enable = cqe_round ? 1 : 0;
+        wr->flag.bs.complete_enable = 1;
         urma_jfs_wr_t *bad_wr = NULL;
         if (cfg->jetty_mode == PERFTEST_JETTY_SIMPLEX) {
             status = urma_post_jfs_wr(ctx->jfs[id], wr, &bad_wr);
@@ -1117,30 +1099,33 @@ static void *pingpong_server_worker_send(void *arg)
             break;
         }
 
-        if (cqe_round) {
-            do {
-                /* -e: block on the send completion event; on wait failure fall
-                 * through to the poll, the loop conditions decide the outcome. */
-                if (cfg->use_jfce == true) {
-                    (void)wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout);
-                }
-                cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
-            } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
-                     (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
-            if (cqe_cnt < 0) {
-                LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
-                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
-                break;
+        do {
+            /* -e: block on the send completion event; on wait failure fall
+             * through to the poll, the loop conditions decide the outcome. */
+            if (cfg->use_jfce == true) {
+                (void)wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout);
             }
-            if (cqe_cnt == 0) {
-                break;
-            }
-            if (cr.status != URMA_CR_SUCCESS) {
-                LOG_ERROR("CR error: %s (status %d), thread %u.\n",
-                          cr_status_str((int)cr.status), (int)cr.status, id);
-                (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
-                break;
-            }
+            cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
+        } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
+                 (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
+        if (cqe_cnt < 0) {
+            LOG_ERROR("Failed to poll jfc, thread %u.\n", id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+        if (cqe_cnt == 0) {
+            break;
+        }
+        if (cr.status != URMA_CR_SUCCESS) {
+            LOG_ERROR("CR error: %s (status %d), thread %u.\n",
+                      cr_status_str((int)cr.status), (int)cr.status, id);
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
+        }
+
+        if (pingpong_post_recv(ctx, cfg, id) != 0) {
+            (void)__sync_bool_compare_and_swap(&run_ctx->abort, 0, 1);
+            break;
         }
 
         rcnt++;
