@@ -366,24 +366,21 @@ static void *sequential_worker(void *arg)
         }
 
         int cqe_cnt;
-        do {
-            /* -e: block on the completion event instead of busy-polling. The
-             * wait timeout follows the same semantics as the classic paths
-             * (hard error unless an exit condition is set). Note the event
-             * wake-up latency lands in the per-packet latency sample -- the
-             * documented cost of choosing -e. */
-            if (cfg->use_jfce == true) {
-                if (wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
-                    if (!run_ctx->abort && !g_exit_flag &&
-                        !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
-                        LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
-                        t->end_time = get_cycles();
-                        return (void *)(intptr_t)(-1);
-                    }
-                    cqe_cnt = 0;
-                    break;
-                }
+        /* -e: wait for the completion event ONCE, then poll continuously
+         * until the CQE becomes visible (perftest poll_jfc_until_expected_cqe
+         * semantics: "cqes may not be generated simultaneously, it is
+         * necessary to poll continuously"). Re-waiting after an empty poll
+         * would sleep on an already-consumed event and pay a full wake-up
+         * in every packet's latency sample. */
+        if (cfg->use_jfce == true && wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
+            if (!run_ctx->abort && !g_exit_flag &&
+                !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
+                LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
+                t->end_time = get_cycles();
+                return (void *)(intptr_t)(-1);
             }
+        }
+        do {
             cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
@@ -898,20 +895,18 @@ static void *pingpong_worker_send(void *arg)
         }
 
         int cqe_cnt;
-        do {
-            /* -e: block on the send completion event instead of busy-polling. */
-            if (cfg->use_jfce == true) {
-                if (wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
-                    if (!run_ctx->abort && !g_exit_flag &&
-                        !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
-                        LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
-                        t->end_time = get_cycles();
-                        return (void *)(intptr_t)(-1);
-                    }
-                    cqe_cnt = 0;
-                    break;
-                }
+        /* -e: wait for the send completion event ONCE, then poll continuously
+         * until the CQE is visible (perftest semantics: the event may fire
+         * before the CQE is pollable; keep polling, never block again). */
+        if (cfg->use_jfce == true && wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout) != 0) {
+            if (!run_ctx->abort && !g_exit_flag &&
+                !(cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE)) {
+                LOG_ERROR("Failed to wait jfce event, thread %u.\n", id);
+                t->end_time = get_cycles();
+                return (void *)(intptr_t)(-1);
             }
+        }
+        do {
             cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  (cfg->time_type.bs.iterations == 1 || run_ctx->state != END_STATE));
@@ -946,13 +941,13 @@ static void *pingpong_worker_send(void *arg)
         /* Wait for the peer's reply send: one recv CQE per round trip. */
         uint64_t reply_deadline = get_cycles() +
                                   (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
+        /* -e: wait for the receive event ONCE, then poll continuously until
+         * the reply CQE is visible (perftest semantics: poll, do not block
+         * again). The reply deadline and exit conditions bound the spin. */
+        if (cfg->use_jfce == true) {
+            (void)wait_jfc_event(ctx->jfce_r[id], cfg->wait_jfc_timeout);
+        }
         do {
-            /* -e: block on the receive event; on wait failure (timeout, peer
-             * gone) fall through to the poll -- the reply deadline and the
-             * exit conditions decide the outcome. */
-            if (cfg->use_jfce == true) {
-                (void)wait_jfc_event(ctx->jfce_r[id], cfg->wait_jfc_timeout);
-            }
             cqe_cnt = urma_poll_jfc(ctx->jfc_r[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  get_cycles() < reply_deadline &&
@@ -1053,13 +1048,13 @@ static void *pingpong_server_worker_send(void *arg)
         uint64_t reply_deadline = get_cycles() +
                                   (uint64_t)(t->cpu_mhz * PERFTEST_M * PINGPONG_PEER_TIMEOUT_S);
         int cqe_cnt;
+        /* -e: wait for the request event ONCE, then poll continuously until
+         * the CQE is visible (perftest semantics: poll, do not block again).
+         * The deadline and exit conditions bound the spin. */
+        if (cfg->use_jfce == true) {
+            (void)wait_jfc_event(ctx->jfce_r[id], cfg->wait_jfc_timeout);
+        }
         do {
-            /* -e: block on the receive event; on wait failure (timeout,
-             * client gone) fall through to the poll -- the deadline and the
-             * exit conditions decide the outcome. */
-            if (cfg->use_jfce == true) {
-                (void)wait_jfc_event(ctx->jfce_r[id], cfg->wait_jfc_timeout);
-            }
             cqe_cnt = urma_poll_jfc(ctx->jfc_r[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  get_cycles() < reply_deadline &&
@@ -1099,12 +1094,12 @@ static void *pingpong_server_worker_send(void *arg)
             break;
         }
 
+        /* -e: wait for the reply send completion event ONCE, then poll
+         * continuously until the CQE is visible (perftest semantics). */
+        if (cfg->use_jfce == true) {
+            (void)wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout);
+        }
         do {
-            /* -e: block on the send completion event; on wait failure fall
-             * through to the poll, the loop conditions decide the outcome. */
-            if (cfg->use_jfce == true) {
-                (void)wait_jfc_event(ctx->jfce_s[id], cfg->wait_jfc_timeout);
-            }
             cqe_cnt = urma_poll_jfc(ctx->jfc_s[id], 1, &cr);
         } while (cqe_cnt == 0 && !run_ctx->abort && !g_exit_flag &&
                  (cfg->time_type.bs.duration != 1 || run_ctx->state != END_STATE));
